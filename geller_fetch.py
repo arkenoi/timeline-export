@@ -81,10 +81,11 @@ def one(msg, f):
 # ---------- request ----------
 ODLH = 79   # GellerDataType.ENCRYPTED_ONDEVICE_LOCATION_HISTORY
 
-def build_request(sync_token=None, client_id="SEMANTICLOCATION"):
-    # SyncItem{ dataType=1, syncToken=2 }
+def build_request(sync_token=None, client_id="SEMANTICLOCATION", page=None):
+    # SyncItem{ dataType=1, syncToken=2, pageToken=3 }
     item = fld_varint(1, ODLH)
     if sync_token: item += fld_str(2, sync_token)
+    if page: item += fld_bytes(3, page)
     # BatchSyncRequest{ items=1, clientId=2 }
     return fld_bytes(1, item) + fld_str(2, client_id)
 
@@ -161,6 +162,39 @@ def sync_token_of(resp_msg):
         if isinstance(tok, bytes): return tok.decode('utf8', 'replace')
     return None
 
+def page_token_of(resp_msg):
+    """SyncResult field 4: token of the next page, absent on the last one.
+
+    The server limits a response to about 3.5 MiB and sets no "has more" flag, so this token
+    is the only sign that data is left. microG's proto calls the field corpusName.
+    """
+    for _, item_b in resp_msg.get(1, []):
+        sr_b = one(parse(item_b), 2)
+        if not sr_b: continue
+        tok = one(parse(sr_b), 4)
+        if isinstance(tok, bytes) and tok: return tok
+    return None
+
+def blocks_of(resp_msg):
+    """{(database id, block number)} from the element ids "<db>;<table>;<first id>;<last id>"."""
+    out = set()
+    for _, item_b in resp_msg.get(1, []):
+        sr_b = one(parse(item_b), 2)
+        if not sr_b: continue
+        sr = parse(sr_b)
+        for _, el_b in sr.get(5, []) + sr.get(6, []):
+            parts = (one(parse(el_b), 2) or b'').decode('utf8', 'replace').split(';')
+            if len(parts) == 4 and parts[1] == 'semantic_segment_table' and parts[2].isdigit():
+                out.add((parts[0], int(parts[2]) // 1024))     # a block spans 1024 row ids
+    return out
+
+def missing_blocks(blocks):
+    """{database id: [block numbers absent between the lowest and the highest one]}"""
+    by_db = {}
+    for db, n in blocks: by_db.setdefault(db, set()).add(n)
+    gaps = {db: sorted(set(range(min(ns), max(ns))) - ns) for db, ns in by_db.items()}
+    return {db: g for db, g in gaps.items() if g}
+
 def rows_of(snap):
     cols = [(c[1]).decode('utf8', 'replace') for c in snap.get(4, [])]
     for _, row_b in snap.get(5, []):
@@ -235,42 +269,57 @@ def main():
     except ImportError:
         sys.exit("error: pip install 'httpx[http2]' cryptography")
 
-    body = grpc_frame(build_request(a.sync_token))
+    url = "https://geller-pa.googleapis.com/geller.oneplatform.GellerService/BatchSync"
+    recs, blocks, snaps, page, seen, n_page = {}, set(), 0, None, set(), 0
     with httpx.Client(http2=True, timeout=60) as c:
-        r = c.post("https://geller-pa.googleapis.com/geller.oneplatform.GellerService/BatchSync",
-                   content=body,
-                   headers={"content-type": "application/grpc",
-                            "authorization": f"Bearer {token}",
-                            "grpc-accept-encoding": "identity,gzip",
-                            "te": "trailers"})
-    if a.debug:
-        print(f"  HTTP {r.status_code} {r.http_version}  ct={r.headers.get('content-type')!r} "
-              f"grpc-status={r.headers.get('grpc-status')!r} grpc-encoding={r.headers.get('grpc-encoding')!r} "
-              f"len={len(r.content)}", file=sys.stderr)
-    if r.status_code != 200:
-        body = r.content[:200].decode('utf8', 'replace').replace('\n', ' ')
-        sys.exit(f"HTTP {r.status_code} from {r.url} — not a gRPC response.\n  body: {body}")
-    status = r.headers.get("grpc-status", "0")
-    if status != "0":
-        sys.exit(f"gRPC error {status}: {r.headers.get('grpc-message','(no message)')}")
-    if a.raw:
-        with open(a.raw, "wb") as f: f.write(r.content)
+        while True:
+            n_page += 1
+            r = c.post(url, content=grpc_frame(build_request(a.sync_token, page=page)),
+                       headers={"content-type": "application/grpc",
+                                "authorization": f"Bearer {token}",
+                                "grpc-accept-encoding": "identity,gzip",
+                                "te": "trailers"})
+            if a.debug:
+                print(f"  page {n_page}: HTTP {r.status_code} {r.http_version}  "
+                      f"ct={r.headers.get('content-type')!r} "
+                      f"grpc-status={r.headers.get('grpc-status')!r} "
+                      f"grpc-encoding={r.headers.get('grpc-encoding')!r} "
+                      f"len={len(r.content)}", file=sys.stderr)
+            if r.status_code != 200:
+                body = r.content[:200].decode('utf8', 'replace').replace('\n', ' ')
+                sys.exit(f"HTTP {r.status_code} from {r.url} — not a gRPC response.\n  body: {body}")
+            status = r.headers.get("grpc-status", "0")
+            if status != "0":
+                sys.exit(f"gRPC error {status}: {r.headers.get('grpc-message','(no message)')}")
+            if a.raw:
+                with open(a.raw if n_page == 1 else f"{a.raw}.{n_page}", "wb") as f:
+                    f.write(r.content)
 
-    recs, snaps = [], 0
-    frames = grpc_unframe(r.content, r.headers.get('grpc-encoding', 'gzip'))
-    if not frames: sys.exit('empty gRPC response')
-    for snap in snapshots(parse(frames[0]), key):
-        snaps += 1
-        table = (one(snap, 1) or b'').decode('utf8', 'replace')
-        dbid = one(snap, 6)
-        if table != 'semantic_segment_table': continue
-        for row in rows_of(snap):
-            if row.get('semantic_segment'):
-                row.setdefault('database_id', dbid)
-                recs.append(row)
+            frames = grpc_unframe(r.content, r.headers.get('grpc-encoding', 'gzip'))
+            if not frames: sys.exit('empty gRPC response')
+            msg = parse(frames[0])
+            blocks |= blocks_of(msg)
+            for snap in snapshots(msg, key):
+                snaps += 1
+                table = (one(snap, 1) or b'').decode('utf8', 'replace')
+                dbid = one(snap, 6)
+                if table != 'semantic_segment_table': continue
+                for row in rows_of(snap):
+                    if row.get('semantic_segment'):
+                        row.setdefault('database_id', dbid)
+                        # a phone that restored a backup uploads those rows again
+                        recs[row.get('segment_id')] = row
+            page = page_token_of(msg)
+            if not page: break
+            if page in seen: sys.exit('error: the server repeats a page token; download is incomplete')
+            seen.add(page)
+
+    for db, missing in missing_blocks(blocks).items():
+        print(f"  warn: database {db}: blocks {missing} are not in the backup. Either all their "
+              "rows were deleted, or the download is incomplete.", file=sys.stderr)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    n = write_db(a.out, recs)
-    print(f"wrote {a.out}: {n} segments from {snaps} snapshot(s)", file=sys.stderr)
+    n = write_db(a.out, list(recs.values()))
+    print(f"wrote {a.out}: {n} segments from {snaps} snapshot(s), {n_page} page(s)", file=sys.stderr)
     print("next: python3 odlh_export.py %s -o out/Timeline-latest.json --stats" % a.out, file=sys.stderr)
 
 if __name__ == "__main__":
